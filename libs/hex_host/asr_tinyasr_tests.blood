@@ -1,0 +1,13 @@
+/// tinyasr engine selection: `.tzf` model paths route to tinyasr, all other
+/// models keep the transcribe.cpp path (see `AsrEngineDispatch`).
+namespace hex_host
+
+test "tinyasr: model path routing" {
+    assert is_tinyasr_model_path("/models/ko.tzf")
+    assert is_tinyasr_model_path("/models/en-es-it-pt.TZF")
+    assert is_tinyasr_model_path("ko.tzf")
+    assert !is_tinyasr_model_path("/models/parakeet-unified-en-0.6b-Q8_0.gguf")
+    assert !is_tinyasr_model_path("/models/ggml-model-q5_0.bin")
+    assert !is_tinyasr_model_path("/models/ko.tzf.gz")
+    assert !is_tinyasr_model_path("")
+}

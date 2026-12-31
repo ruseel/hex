@@ -112,6 +112,13 @@ test "legacy GGML .bin validation, discovery, display names, and family classifi
         assert validate_gguf_model_file(short_bin) is .Err
         assert validate_gguf_model_file(lmgg_in_gguf) is .Err
 
+        let ok_tzf = path_join(dir, "ko.tzf")
+        let bad_tzf = path_join(dir, "bad.tzf")
+        at_write_bytes_padded(ok_tzf, "TZF7", 32)?
+        at_write_bytes_padded(bad_tzf, "GGUF", 32)?
+        assert validate_gguf_model_file(ok_tzf) == .Ok("tinyasr TZF7 model")
+        assert validate_gguf_model_file(bad_tzf) == .Err("not a tinyasr model (invalid magic bytes)")
+
         // Scanner picks up pinned legacy .bin files meeting MODEL_MIN_BYTES and skips tokenizer.bin.
         let sdir = path_join(dir, "scan")
         std.sys.Fs.make_dir_all(sdir)?

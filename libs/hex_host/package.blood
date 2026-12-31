@@ -13,6 +13,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "hex_asr_*",
+            "hex_tinyasr_*",
             "hex_mac_*",
             // C / CoreFoundation / libdispatch / libobjc / framework globals for pkg/objc bridges
             "_Block_copy",
@@ -146,6 +147,7 @@ Package {
         macos: Link {
             c_sources: [
                 "asr_shim.c",
+                "asr_tinyasr_shim.c",
                 "mac/runtime_mac.m",
                 "mac/transcribe_parakeet_hooks.m",
                 "mac/blood_parakeet_dec.c",
@@ -183,10 +185,10 @@ Package {
                 "mac/download_mac.m",
                 "mac/jsc_mac.m"
             ]
-            include_dirs: ["mac", "vendor/transcribe/include"]
+            include_dirs: ["mac", "vendor/transcribe/include", "vendor/tinyasr/include"]
             c_flags: ["-fobjc-arc", "-O3", "-Wall", "-Wextra", "-Werror"]
-            libs: ["transcribe", "ggml", "ggml-cpu", "ggml-metal", "ggml-base", "c++", "m"]
-            ld_flags: ["-Lvendor/transcribe/lib"]
+            libs: ["transcribe", "ggml", "ggml-cpu", "ggml-metal", "ggml-base", "tinyasr", "c++", "m"]
+            ld_flags: ["-Lvendor/transcribe/lib", "-Lvendor/tinyasr/lib"]
             frameworks: [
                 "AppKit",
                 "Foundation",
@@ -225,16 +227,18 @@ Package {
                 "linux/kde_linux.c",
                 "linux/portal_util_linux.c",
                 "linux/portal_linux.c",
-                "asr_shim.c"
+                "asr_shim.c",
+                "asr_tinyasr_shim.c"
             ]
-            include_dirs: ["linux", "mac", "vendor/transcribe/include"]
+            include_dirs: ["linux", "mac", "vendor/transcribe/include", "vendor/tinyasr/include"]
             c_flags: ["-std=c11", "-D_GNU_SOURCE", "-O3", "-Wall", "-Wextra", "-Werror", "-pthread"]
-            libs: ["transcribe", "ggml", "ggml-cpu", "ggml-base", "stdc++", "m", "pthread", "dl"]
-            ld_flags: ["-Lvendor/transcribe/lib"]
+            libs: ["transcribe", "ggml", "ggml-cpu", "ggml-base", "tinyasr", "stdc++", "m", "pthread", "dl"]
+            ld_flags: ["-Lvendor/transcribe/lib", "-Lvendor/tinyasr/lib"]
         }
         windows: Link {
             c_sources: [
                 "asr_shim.c",
+                "asr_tinyasr_shim.c",
                 "windows/runtime_win.c",
                 "windows/runtime_shell_win.c",
                 "windows/updater_win.c",
@@ -260,7 +264,7 @@ Package {
                 "windows/shot_editor_win.c",
                 "windows/rec_editor_win.c"
             ]
-            include_dirs: ["windows", "mac", "vendor/transcribe/include"]
+            include_dirs: ["windows", "mac", "vendor/transcribe/include", "vendor/tinyasr/include"]
             c_flags: [
                 "-std=c11",
                 "-O3",
@@ -277,6 +281,7 @@ Package {
             ]
             libs: [
                 "transcribe",
+                "tinyasr",
                 "ggml",
                 "ggml-cpu",
                 "ggml-vulkan",
@@ -308,9 +313,12 @@ Package {
                 "mfplat",
                 "mfreadwrite",
                 "mfuuid",
-                "runtimeobject"
+                "runtimeobject",
+                "ws2_32",
+                "userenv",
+                "ntdll"
             ]
-            ld_flags: ["-Lvendor/transcribe/lib"]
+            ld_flags: ["-Lvendor/transcribe/lib", "-Lvendor/tinyasr/lib"]
         }
     }
 }

@@ -143,6 +143,16 @@ priv fn validate_gguf_model_file(path: str) -> Result<str, str> needs { std.sys.
         if fsz < 24 {
             return .Err("model file is too small (${fsz} bytes)")
         }
+        if ends_with_ci(path, ".tzf") {
+            // tinyasr model (see libs/hex_host/asr_tinyasr.blood): TZF1..TZF7 magic.
+            let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+            let got = std.sys.Fs.read_at(fd, 0, 4, mut hdr)?
+            let v = hdr.view_of()
+            if got == 4 && v[0] == 0x54u8 && v[1] == 0x5au8 && v[2] == 0x46u8 && v[3] >= 0x31u8 && v[3] <= 0x37u8 {
+                return .Ok("tinyasr TZF${v[3] - 0x30u8} model")
+            }
+            return .Err("not a tinyasr model (invalid magic bytes)")
+        }
         if ends_with_ci(path, ".bin") {
             let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
             let got = std.sys.Fs.read_at(fd, 0, 4, mut hdr)?

@@ -1,9 +1,9 @@
 /// Cross-platform pure-Blood ASR bridge wiring `libs/hex_asr` (`AsrWorker`,
-/// `AsrRetirer`, `AsrQueue`, `PackedVocab`) onto `AsrEngineLive` (`asr_engine.blood`).
+/// `AsrRetirer`, `AsrQueue`, `PackedVocab`) onto `AsrEngineDispatch` (`asr_tinyasr.blood`: `.tzf` models via tinyasr, others via `AsrEngineLive`/transcribe.cpp).
 ///
 /// Exports all 24 `hex_asr_*` symbols plus `hex_asr_shutdown` as needs-free
 /// `@export` roots (matching `mac_objc.blood`), sealing `std.sys.Threads.Live`,
-/// `std.sys.Clock.Live`, `AsrShim`, and `AsrEngineLive` inside `hex_host` so
+/// `std.sys.Clock.Live`, `AsrShim`, `TinyAsrShim`, and `AsrEngineDispatch` inside `hex_host` so
 /// `src/` callers keep their existing `hex_host.AsrHost` signatures unchanged.
 namespace hex_host
 
@@ -392,12 +392,12 @@ priv fn slot_poll_result(handle: u64, mut meta: [u64], mut out: [u8]) -> i64
 
 @c_fn("hex_asr_shutdown_atexit")
 pub fn asr_shutdown_atexit() {
-    provide { AsrShim, AsrEngineLive } { asr_shutdown_impl() }
+    provide { AsrShim, TinyAsrShim, AsrEngineDispatch } { asr_shutdown_impl() }
 }
 
 @export("hex_asr_shutdown")
 pub fn asr_export_shutdown() {
-    provide { AsrShim, AsrEngineLive } { asr_shutdown_impl() }
+    provide { AsrShim, TinyAsrShim, AsrEngineDispatch } { asr_shutdown_impl() }
 }
 
 @export("hex_asr_init_logging")
@@ -407,14 +407,14 @@ pub fn asr_export_init_logging(verbose: u64) {
 
 @export("hex_asr_load_model")
 pub fn asr_export_load_model(path: [u8], use_gpu: u64, n_threads: u64) -> u64 {
-    provide { std.sys.Threads.Live, std.sys.Clock.Live, AsrShim, AsrEngineLive } {
+    provide { std.sys.Threads.Live, std.sys.Clock.Live, AsrShim, TinyAsrShim, AsrEngineDispatch } {
         open_model_impl(path, use_gpu, n_threads, false, false)
     }
 }
 
 @export("hex_asr_load_model_async")
 pub fn asr_export_load_model_async(path: [u8], use_gpu: u64, n_threads: u64) -> u64 {
-    provide { std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemEnv, AsrShim, AsrEngineLive } {
+    provide { std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemEnv, AsrShim, TinyAsrShim, AsrEngineDispatch } {
         let prewarm = use_gpu != 0 && !std.os.macos() && asr_prewarm_enabled()
         open_model_impl(path, use_gpu, n_threads, true, prewarm)
     }
@@ -422,18 +422,18 @@ pub fn asr_export_load_model_async(path: [u8], use_gpu: u64, n_threads: u64) -> 
 
 @export("hex_asr_is_ready")
 pub fn asr_export_is_ready(handle: u64) -> u64 {
-    provide { AsrShim, AsrEngineLive } { slot_ctrl(handle, .IsReady, 0) }
+    provide { AsrShim, TinyAsrShim, AsrEngineDispatch } { slot_ctrl(handle, .IsReady, 0) }
 }
 
 @export("hex_asr_supports_streaming")
 pub fn asr_export_supports_streaming(handle: u64) -> u64 {
-    provide { AsrShim, AsrEngineLive } { slot_ctrl(handle, .SupportsStreaming, 0) }
+    provide { AsrShim, TinyAsrShim, AsrEngineDispatch } { slot_ctrl(handle, .SupportsStreaming, 0) }
 }
 
 @export("hex_asr_get_caps")
 pub fn asr_export_get_caps(handle: u64, mut out_words: [u64]) -> u64 {
     if out_words.len() < 4 { return 0 }
-    provide { AsrShim, AsrEngineLive } {
+    provide { AsrShim, TinyAsrShim, AsrEngineDispatch } {
         let .Some(sh) = lookup_slot(handle) else { return 0 }
         let caps_opt: Option<hex_asr.ModelCaps> = std.sync.Shared.with_mutex(sh) { mut s =>
             match s.worker {
@@ -456,7 +456,7 @@ pub fn asr_export_get_caps(handle: u64, mut out_words: [u64]) -> u64 {
 pub fn asr_export_set_language(handle: u64, lang: [u8]) -> u64 {
     let n = utf8_safe_prefix_len(lang, hex_asr.MAX_LANGUAGE_BYTES)
     let norm = if n == 0 { "" } else { std.text.from_utf8_slice(lang[0..n]) ?? "" }
-    provide { AsrShim, AsrEngineLive } {
+    provide { AsrShim, TinyAsrShim, AsrEngineDispatch } {
         let .Some(sh) = lookup_slot(handle) else { return 0 }
         let ok = std.sync.Shared.with_mutex(sh) { mut s =>
             match s.worker {
@@ -474,7 +474,7 @@ pub fn asr_export_set_language(handle: u64, lang: [u8]) -> u64 {
 
 @export("hex_asr_set_vocabulary")
 pub fn asr_export_set_vocabulary(handle: u64, tsv: [u8]) -> u64 {
-    provide { AsrShim, AsrEngineLive } {
+    provide { AsrShim, TinyAsrShim, AsrEngineDispatch } {
         let .Some(sh) = lookup_slot(handle) else { return 0 }
         let ok = std.sync.Shared.with_mutex(sh) { mut s =>
             match s.worker {
@@ -492,7 +492,7 @@ pub fn asr_export_set_vocabulary(handle: u64, tsv: [u8]) -> u64 {
 
 @export("hex_asr_free_model")
 pub fn asr_export_free_model(handle: u64) -> u64 {
-    provide { std.sys.Threads.Live, AsrShim, AsrEngineLive } {
+    provide { std.sys.Threads.Live, AsrShim, TinyAsrShim, AsrEngineDispatch } {
         let .Some(entry) = remove_entry(handle) else { return 0 }
         let AsrEntry { id: _id, slot } = move entry
         if take_slot_worker(move slot) is .Some(w) {
@@ -517,7 +517,7 @@ priv fn asr_check_sync_pcm(handle: u64, pcm_len: u64, empty_msg: str, too_long_m
 
 @export("hex_asr_run_offline")
 pub fn asr_export_run_offline(handle: u64, pcm: [f32], mut out: [u8]) -> i64 {
-    provide { AsrShim, AsrEngineLive } {
+    provide { AsrShim, TinyAsrShim, AsrEngineDispatch } {
         if !asr_check_sync_pcm(handle, pcm.len(), "the file contains no audio", "audio exceeds maximum offline clip length") { return -1 }
         slot_sync_text(handle, .Offline, pcm, mut out)
     }
@@ -525,7 +525,7 @@ pub fn asr_export_run_offline(handle: u64, pcm: [f32], mut out: [u8]) -> i64 {
 
 @export("hex_asr_stream_begin")
 pub fn asr_export_stream_begin(handle: u64) -> u64 {
-    provide { AsrShim, AsrEngineLive } {
+    provide { AsrShim, TinyAsrShim, AsrEngineDispatch } {
         let .Some(sync) = lookup_sync_handle(handle) else { return 0 }
         let res = sync.stream_begin()
         hex_asr.AsrSyncHandle.release(move sync)
@@ -541,7 +541,7 @@ pub fn asr_export_stream_begin(handle: u64) -> u64 {
 
 @export("hex_asr_stream_feed")
 pub fn asr_export_stream_feed(handle: u64, pcm: [f32], mut out: [u8]) -> i64 {
-    provide { AsrShim, AsrEngineLive } {
+    provide { AsrShim, TinyAsrShim, AsrEngineDispatch } {
         if !asr_check_sync_pcm(handle, pcm.len(), "audio chunk is empty", "audio exceeds maximum stream chunk length") { return -1 }
         slot_sync_text(handle, .StreamFeed, pcm, mut out)
     }
@@ -549,55 +549,55 @@ pub fn asr_export_stream_feed(handle: u64, pcm: [f32], mut out: [u8]) -> i64 {
 
 @export("hex_asr_stream_finalize")
 pub fn asr_export_stream_finalize(handle: u64, mut out: [u8]) -> i64 {
-    provide { AsrShim, AsrEngineLive } { slot_sync_text(handle, .StreamFinalize, [], mut out) }
+    provide { AsrShim, TinyAsrShim, AsrEngineDispatch } { slot_sync_text(handle, .StreamFinalize, [], mut out) }
 }
 
 @export("hex_asr_stream_reset")
 pub fn asr_export_stream_reset(handle: u64) -> u64 {
-    provide { AsrShim, AsrEngineLive } { slot_ctrl(handle, .StreamReset, 0) }
+    provide { AsrShim, TinyAsrShim, AsrEngineDispatch } { slot_ctrl(handle, .StreamReset, 0) }
 }
 
 @export("hex_asr_submit_offline")
 pub fn asr_export_submit_offline(handle: u64, job_id: u64, pcm: [f32]) -> u64 {
     if handle == 0 || pcm.is_empty() || pcm.len() > hex_asr.MAX_SYNC_PCM_SAMPLES { return 0 }
-    provide { std.sys.Clock.Live, AsrShim, AsrEngineLive } { slot_submit(handle, .Offline, job_id, pcm) }
+    provide { std.sys.Clock.Live, AsrShim, TinyAsrShim, AsrEngineDispatch } { slot_submit(handle, .Offline, job_id, pcm) }
 }
 
 @export("hex_asr_submit_offline_timed")
 pub fn asr_export_submit_offline_timed(handle: u64, job_id: u64, pcm: [f32]) -> u64 {
     if handle == 0 || pcm.is_empty() || pcm.len() > hex_asr.MAX_SYNC_PCM_SAMPLES { return 0 }
-    provide { std.sys.Clock.Live, AsrShim, AsrEngineLive } { slot_submit(handle, .OfflineTimed, job_id, pcm) }
+    provide { std.sys.Clock.Live, AsrShim, TinyAsrShim, AsrEngineDispatch } { slot_submit(handle, .OfflineTimed, job_id, pcm) }
 }
 
 @export("hex_asr_submit_stream_begin")
 pub fn asr_export_submit_stream_begin(handle: u64, job_id: u64) -> u64 {
-    provide { std.sys.Clock.Live, AsrShim, AsrEngineLive } { slot_submit(handle, .StreamBegin, job_id, []) }
+    provide { std.sys.Clock.Live, AsrShim, TinyAsrShim, AsrEngineDispatch } { slot_submit(handle, .StreamBegin, job_id, []) }
 }
 
 @export("hex_asr_submit_stream_feed")
 pub fn asr_export_submit_stream_feed(handle: u64, job_id: u64, pcm: [f32]) -> u64 {
     if handle == 0 || pcm.is_empty() || pcm.len() > hex_asr.MAX_SYNC_PCM_SAMPLES { return 0 }
-    provide { std.sys.Clock.Live, AsrShim, AsrEngineLive } { slot_submit(handle, .StreamFeed, job_id, pcm) }
+    provide { std.sys.Clock.Live, AsrShim, TinyAsrShim, AsrEngineDispatch } { slot_submit(handle, .StreamFeed, job_id, pcm) }
 }
 
 @export("hex_asr_submit_stream_finalize")
 pub fn asr_export_submit_stream_finalize(handle: u64, job_id: u64) -> u64 {
-    provide { std.sys.Clock.Live, AsrShim, AsrEngineLive } { slot_submit(handle, .StreamFinalize, job_id, []) }
+    provide { std.sys.Clock.Live, AsrShim, TinyAsrShim, AsrEngineDispatch } { slot_submit(handle, .StreamFinalize, job_id, []) }
 }
 
 @export("hex_asr_cancel_stream")
 pub fn asr_export_cancel_stream(handle: u64, job_id: u64) -> u64 {
-    provide { AsrShim, AsrEngineLive } { slot_ctrl(handle, .CancelStream, job_id) }
+    provide { AsrShim, TinyAsrShim, AsrEngineDispatch } { slot_ctrl(handle, .CancelStream, job_id) }
 }
 
 @export("hex_asr_cancel")
 pub fn asr_export_cancel(handle: u64, job_id: u64) -> u64 {
-    provide { AsrShim, AsrEngineLive } { slot_ctrl(handle, .CancelAll, job_id) }
+    provide { AsrShim, TinyAsrShim, AsrEngineDispatch } { slot_ctrl(handle, .CancelAll, job_id) }
 }
 
 @export("hex_asr_poll_result")
 pub fn asr_export_poll_result(handle: u64, mut meta: [u64], mut out: [u8]) -> i64 {
-    provide { std.sys.Clock.Live, AsrShim, AsrEngineLive } {
+    provide { std.sys.Clock.Live, AsrShim, TinyAsrShim, AsrEngineDispatch } {
         slot_poll_result(handle, mut meta, mut out)
     }
 }
@@ -606,7 +606,7 @@ pub fn asr_export_poll_result(handle: u64, mut meta: [u64], mut out: [u8]) -> i6
 pub fn asr_export_take_timings(handle: u64, job_id: u64, mut out: [u8]) -> i64 {
     if handle == 0 || job_id == 0 { return 0 }
     let out_cap = out.len()
-    provide { AsrShim, AsrEngineLive } {
+    provide { AsrShim, TinyAsrShim, AsrEngineDispatch } {
         let .Some(sh) = lookup_slot(handle) else { return 0 }
         let step = std.sync.Shared.with_mutex(sh) { mut s =>
             if s.pending.blocks_timings(job_id) {

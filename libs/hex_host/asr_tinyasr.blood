@@ -1,0 +1,372 @@
+/// tinyasr (dkaraush/tinyasr) as a selectable `hex_asr.AsrEngine` next to
+/// transcribe.cpp: `TinyAsrShim` FFI bindings over `asr_tinyasr_shim.c`,
+/// the `TinyAsrEngineLive` layer, and `AsrEngineDispatch`, which routes by
+/// model path — a `.tzf` model loads through tinyasr, everything else keeps
+/// the existing transcribe.cpp path (`AsrEngineLive`) unchanged.
+///
+/// tinyasr needs the Silero VAD model next to the `.tzf` file
+/// (`silero_vad.onnx`) or at `$BLOOD_HEX_TINYASR_VAD`; see the shim header.
+/// It recognizes exactly one language per run: the run's language when set,
+/// else `$BLOOD_HEX_TINYASR_LANG`, else the model's first language.
+namespace hex_host
+
+/// Stateless, thread-safe synchronous bindings to `libs/hex_host/asr_tinyasr_shim.c`.
+/// Same ABI shape as `AsrShim` so both engines share the worker contract.
+pub shareable extern service TinyAsrShim {
+    fn load(path: [u8], use_gpu: u64, n_threads: u64, mut out_caps: [u64], mut out_err: [u8]) -> u64 = "hex_tinyasr_shim_load"
+    fn free(handle: u64) = "hex_tinyasr_shim_free"
+    fn set_abort(handle: u64, aborted: u64) = "hex_tinyasr_shim_set_abort"
+    fn copy_text(handle: u64, mut out: [u8]) -> u64 = "hex_tinyasr_shim_copy_text"
+    fn transcribe(
+        handle: u64,
+        pcm: [f32],
+        lang: [u8],
+        timed: u32,
+        vocab_mode: u32,
+        vb: [u8],
+        term_offs: [i32],
+        sl_offs: [i32],
+        sl_term: [i32],
+        ctx: [i32],
+        mut out_meta: [u64],
+        mut out: [u8],
+    ) -> i64 = "hex_tinyasr_shim_transcribe"
+    fn timing_counts(handle: u64, mut out: [i32]) = "hex_tinyasr_shim_timing_counts"
+    fn timing_row(handle: u64, is_word: u32, idx: i32, mut out_ms: [i64], mut out: [u8]) -> i64 = "hex_tinyasr_shim_timing_row"
+    fn stream_begin(
+        handle: u64,
+        lang: [u8],
+        vocab_mode: u32,
+        vb: [u8],
+        term_offs: [i32],
+        sl_offs: [i32],
+        sl_term: [i32],
+        ctx: [i32],
+        policy: u32,
+        p0: i32,
+        p1: i32,
+        p2: i32,
+        mut out_err: [u8],
+    ) -> i64 = "hex_tinyasr_shim_stream_begin"
+    fn stream_feed(handle: u64, pcm: [f32], mut out_meta: [u64], mut out: [u8]) -> i64 = "hex_tinyasr_shim_stream_feed"
+    fn stream_finish(handle: u64, mut out_meta: [u64], mut out: [u8]) -> i64 = "hex_tinyasr_shim_stream_finish"
+    fn stream_reset(handle: u64) = "hex_tinyasr_shim_stream_reset"
+    fn stream_is_active(handle: u64) -> u64 = "hex_tinyasr_shim_stream_is_active"
+}
+
+priv fn read_tiny_text(handle: u64, buf: [u8], len: u64) -> str needs { TinyAsrShim } {
+    if len == 0 { return "" }
+    if len <= buf.len() { return slice_to_str(buf, len) }
+    provide { std.mem.Arena } {
+        let big: [u8] = std.slice.new<u8>(len, 0u8)
+        let got = TinyAsrShim.copy_text(handle, mut big)
+        slice_to_str(big, got)
+    }
+}
+
+priv fn read_tiny_timings(handle: u64) -> hex_asr.Timings needs { TinyAsrShim } {
+    provide { std.mem.Arena } {
+        let counts: [i32] = std.slice.new<i32>(3, 0i32)
+        TinyAsrShim.timing_counts(handle, mut counts)
+        let kind = hex_asr.TimestampKind.from_i32(counts[0])
+        let n_word: u64 = if counts[2] > 0i32 { counts[2].to_u64() } else { 0 }
+        let ms: [i64] = std.slice.new<i64>(2, 0i64)
+        let scratch: [u8] = std.slice.new<u8>(ASR_ROW_BYTES, 0u8)
+        let words: Vec<hex_asr.Word> = Vec.with_capacity(n_word)
+        for i in 0..n_word {
+            let rc = TinyAsrShim.timing_row(handle, 1u32, i.to_i32(), mut ms, mut scratch)
+            if rc >= 0 {
+                let len = rc.to_u64()
+                let text = if len <= scratch.len() {
+                    slice_to_str(scratch, len)
+                } else {
+                    provide { std.mem.Arena } {
+                        let big: [u8] = std.slice.new<u8>(len, 0u8)
+                        let rc2 = TinyAsrShim.timing_row(handle, 1u32, i.to_i32(), mut ms, mut big)
+                        if rc2 < 0 { "" } else { slice_to_str(big, rc2.to_u64()) }
+                    }
+                }
+                words.push(hex_asr.Word { t0_ms: ms[0], t1_ms: ms[1], text: move text })
+            }
+        }
+        hex_asr.Timings { kind, segments: [], words: move words }
+    }
+}
+
+/// Stateless production `hex_asr.AsrEngine` layer backed by `TinyAsrShim`.
+/// Worker QoS, UI wake, and timing logs stay on the shared `AsrShim` side.
+pub layer TinyAsrEngineLive: hex_asr.AsrEngine needs { TinyAsrShim, AsrShim } {
+    fn set_worker_qos(qos: hex_asr.WorkerQos) {
+        let code: u32 = match qos {
+            .UserInteractive => 0u32
+            .Utility => 1u32
+        }
+        AsrShim.set_worker_qos(code)
+    }
+
+    fn load_model(path: str, use_gpu: bool, n_threads: u64) -> Result<hex_asr.LoadedModel, str> {
+        provide { std.mem.Arena } {
+            let caps_w: [u64] = std.slice.new<u64>(7, 0)
+            let err_buf: [u8] = std.slice.new<u8>(ASR_ERR_BYTES, 0u8)
+            let gpu: u64 = if use_gpu { 1 } else { 0 }
+            let h = TinyAsrShim.load(path, gpu, n_threads, mut caps_w, mut err_buf)
+            if h == 0 {
+                return .Err(slice_to_str(err_buf, caps_w[0]))
+            }
+            AsrShim.arm_atexit(AsrShim.shutdown_atexit_cb())
+            let caps = hex_asr.ModelCaps {
+                supports_streaming: caps_w[0] != 0,
+                supports_lang_detect: caps_w[1] != 0,
+                max_audio_ms: caps_w[2],
+                n_languages: caps_w[3],
+                vocab_support: hex_asr.VocabSupport.from_u32(caps_w[4].to_u32()),
+                accepts_parakeet_buffered_stream: caps_w[5] != 0,
+                backend: hex_asr.AsrBackend.from_u64(caps_w[6]),
+            }
+            .Ok(hex_asr.LoadedModel { handle: h, caps })
+        }
+    }
+
+    fn free_model(handle: u64) {
+        TinyAsrShim.free(handle)
+    }
+
+    fn set_abort(handle: u64, aborted: bool) {
+        TinyAsrShim.set_abort(handle, if aborted { 1 } else { 0 })
+    }
+
+    fn transcribe(handle: u64, pcm: [f32], params: hex_asr.RunParams) -> hex_asr.OfflineOutcome {
+        provide { std.mem.Arena } {
+            let meta: [u64] = std.slice.new<u64>(1, 0)
+            let buf: [u8] = std.slice.new<u8>(ASR_SCRATCH_BYTES, 0u8)
+            let timed: u32 = if params.timed { 1u32 } else { 0u32 }
+            let rc = TinyAsrShim.transcribe(
+                handle,
+                pcm,
+                params.language,
+                timed,
+                vocab_mode_code(params.vocab_mode),
+                params.vocab.bytes.view_of(),
+                params.vocab.term_offsets.view_of(),
+                params.vocab.sounds_like_offsets.view_of(),
+                params.vocab.sounds_like_term.view_of(),
+                params.vocab.contextual_terms.view_of(),
+                mut meta,
+                mut buf,
+            )
+            if rc == -2 {
+                return .Aborted
+            }
+            if rc < 0 {
+                return .Err(slice_to_str(buf, meta[0]))
+            }
+            let text = read_tiny_text(handle, buf, rc.to_u64())
+            let timings: Option<hex_asr.Timings> = if params.timed {
+                .Some(read_tiny_timings(handle))
+            } else {
+                .None
+            }
+            .Ok(hex_asr.OfflineOutput { text: move text, timings: move timings })
+        }
+    }
+
+    fn stream_begin(handle: u64, params: hex_asr.RunParams, policy: hex_asr.StreamPolicy) -> Result<(), str> {
+        let (pcode, p0, p1, p2): (u32, i32, i32, i32) = match policy {
+            .Default => (0u32, 0i32, 0i32, 0i32)
+            .ParakeetBuffered { left_ms, chunk_ms, right_ms } => (1u32, left_ms, chunk_ms, right_ms)
+            .ParakeetCache { right_frames } => (2u32, right_frames, 0i32, 0i32)
+        }
+        provide { std.mem.Arena } {
+            let err_buf: [u8] = std.slice.new<u8>(ASR_ERR_BYTES, 0u8)
+            let rc = TinyAsrShim.stream_begin(
+                handle,
+                params.language,
+                vocab_mode_code(params.vocab_mode),
+                params.vocab.bytes.view_of(),
+                params.vocab.term_offsets.view_of(),
+                params.vocab.sounds_like_offsets.view_of(),
+                params.vocab.sounds_like_term.view_of(),
+                params.vocab.contextual_terms.view_of(),
+                pcode,
+                p0,
+                p1,
+                p2,
+                mut err_buf,
+            )
+            if rc == 0 {
+                .Ok(())
+            } else {
+                let mag = std.i64.unsigned_abs(rc)
+                let elen = if mag > 0 { mag - 1 } else { 0 }
+                .Err(slice_to_str(err_buf, elen))
+            }
+        }
+    }
+
+    fn stream_feed(handle: u64, pcm: [f32]) -> Result<hex_asr.StreamFeedOutput, str> {
+        provide { std.mem.Arena } {
+            let meta: [u64] = std.slice.new<u64>(2, 0)
+            let buf: [u8] = std.slice.new<u8>(ASR_SCRATCH_BYTES, 0u8)
+            let rc = TinyAsrShim.stream_feed(handle, pcm, mut meta, mut buf)
+            if rc < 0 {
+                return .Err(slice_to_str(buf, meta[0]))
+            }
+            let changed = meta[0] != 0
+            let text: Option<str> = if meta[1] != 0 {
+                .Some(read_tiny_text(handle, buf, rc.to_u64()))
+            } else {
+                .None
+            }
+            .Ok(hex_asr.StreamFeedOutput { result_changed: changed, text: move text })
+        }
+    }
+
+    fn stream_finish(handle: u64) -> Result<str, str> {
+        provide { std.mem.Arena } {
+            let meta: [u64] = std.slice.new<u64>(1, 0)
+            let buf: [u8] = std.slice.new<u8>(ASR_SCRATCH_BYTES, 0u8)
+            let rc = TinyAsrShim.stream_finish(handle, mut meta, mut buf)
+            if rc < 0 {
+                return .Err(slice_to_str(buf, meta[0]))
+            }
+            .Ok(read_tiny_text(handle, buf, rc.to_u64()))
+        }
+    }
+
+    fn stream_reset(handle: u64) {
+        TinyAsrShim.stream_reset(handle)
+    }
+
+    fn stream_is_active(handle: u64) -> bool {
+        TinyAsrShim.stream_is_active(handle) != 0
+    }
+
+    fn wake_ui() {
+        AsrShim.wake_ui()
+    }
+
+    fn on_job_timing(timing: hex_asr.JobTiming) {
+        let msg = timing.format_log()
+        if !msg.is_empty() {
+            AsrShim.log_stderr(msg)
+        }
+    }
+}
+
+// ---- Engine dispatch by model path ----
+
+/// Tag bit marking a tinyasr handle inside `AsrEngineDispatch`. Shim handles
+/// are heap pointers, so the top bit is never set by either engine.
+priv const TINYASR_HANDLE_TAG: u64 = 1u64 << 63u64
+
+/// Returns `true` when `path` names a tinyasr model (`.tzf`, any case).
+pub fn is_tinyasr_model_path(path: str) -> bool {
+    path.ends_with(".tzf") || path.ends_with(".TZF")
+}
+
+priv fn tiny_tagged(handle: u64) -> bool {
+    (handle & TINYASR_HANDLE_TAG) != 0
+}
+
+priv fn tiny_untag(handle: u64) -> u64 {
+    if tiny_tagged(handle) { handle - TINYASR_HANDLE_TAG } else { handle }
+}
+
+/// Production `hex_asr.AsrEngine` routing `.tzf` models to tinyasr and all
+/// other models to transcribe.cpp, selected purely by the model file the
+/// user picks. Handles carry `TINYASR_HANDLE_TAG` so later calls route back
+/// to the engine that loaded the model.
+pub layer AsrEngineDispatch: hex_asr.AsrEngine needs { AsrShim, TinyAsrShim } {
+    fn set_worker_qos(qos: hex_asr.WorkerQos) {
+        provide { AsrEngineLive } { hex_asr.AsrEngine.set_worker_qos(qos) }
+    }
+
+    fn load_model(path: str, use_gpu: bool, n_threads: u64) -> Result<hex_asr.LoadedModel, str> {
+        if is_tinyasr_model_path(path) {
+            let res = provide { TinyAsrEngineLive } {
+                hex_asr.AsrEngine.load_model(path, use_gpu, n_threads)
+            }
+            match move res {
+                .Ok(loaded) => .Ok(hex_asr.LoadedModel {
+                    handle: loaded.handle | TINYASR_HANDLE_TAG,
+                    caps: loaded.caps,
+                })
+                .Err(err) => .Err(err)
+            }
+        } else {
+            provide { AsrEngineLive } { hex_asr.AsrEngine.load_model(path, use_gpu, n_threads) }
+        }
+    }
+
+    fn free_model(handle: u64) {
+        if tiny_tagged(handle) {
+            provide { TinyAsrEngineLive } { hex_asr.AsrEngine.free_model(tiny_untag(handle)) }
+        } else {
+            provide { AsrEngineLive } { hex_asr.AsrEngine.free_model(handle) }
+        }
+    }
+
+    fn set_abort(handle: u64, aborted: bool) {
+        if tiny_tagged(handle) {
+            provide { TinyAsrEngineLive } { hex_asr.AsrEngine.set_abort(tiny_untag(handle), aborted) }
+        } else {
+            provide { AsrEngineLive } { hex_asr.AsrEngine.set_abort(handle, aborted) }
+        }
+    }
+
+    fn transcribe(handle: u64, pcm: [f32], params: hex_asr.RunParams) -> hex_asr.OfflineOutcome {
+        if tiny_tagged(handle) {
+            provide { TinyAsrEngineLive } { hex_asr.AsrEngine.transcribe(tiny_untag(handle), pcm, params) }
+        } else {
+            provide { AsrEngineLive } { hex_asr.AsrEngine.transcribe(handle, pcm, params) }
+        }
+    }
+
+    fn stream_begin(handle: u64, params: hex_asr.RunParams, policy: hex_asr.StreamPolicy) -> Result<(), str> {
+        if tiny_tagged(handle) {
+            provide { TinyAsrEngineLive } { hex_asr.AsrEngine.stream_begin(tiny_untag(handle), params, policy) }
+        } else {
+            provide { AsrEngineLive } { hex_asr.AsrEngine.stream_begin(handle, params, policy) }
+        }
+    }
+
+    fn stream_feed(handle: u64, pcm: [f32]) -> Result<hex_asr.StreamFeedOutput, str> {
+        if tiny_tagged(handle) {
+            provide { TinyAsrEngineLive } { hex_asr.AsrEngine.stream_feed(tiny_untag(handle), pcm) }
+        } else {
+            provide { AsrEngineLive } { hex_asr.AsrEngine.stream_feed(handle, pcm) }
+        }
+    }
+
+    fn stream_finish(handle: u64) -> Result<str, str> {
+        if tiny_tagged(handle) {
+            provide { TinyAsrEngineLive } { hex_asr.AsrEngine.stream_finish(tiny_untag(handle)) }
+        } else {
+            provide { AsrEngineLive } { hex_asr.AsrEngine.stream_finish(handle) }
+        }
+    }
+
+    fn stream_reset(handle: u64) {
+        if tiny_tagged(handle) {
+            provide { TinyAsrEngineLive } { hex_asr.AsrEngine.stream_reset(tiny_untag(handle)) }
+        } else {
+            provide { AsrEngineLive } { hex_asr.AsrEngine.stream_reset(handle) }
+        }
+    }
+
+    fn stream_is_active(handle: u64) -> bool {
+        if tiny_tagged(handle) {
+            provide { TinyAsrEngineLive } { hex_asr.AsrEngine.stream_is_active(tiny_untag(handle)) }
+        } else {
+            provide { AsrEngineLive } { hex_asr.AsrEngine.stream_is_active(handle) }
+        }
+    }
+
+    fn wake_ui() {
+        provide { AsrEngineLive } { hex_asr.AsrEngine.wake_ui() }
+    }
+
+    fn on_job_timing(timing: hex_asr.JobTiming) {
+        provide { AsrEngineLive } { hex_asr.AsrEngine.on_job_timing(timing) }
+    }
+}
